@@ -179,7 +179,7 @@ window.Module = {
     }, e => status("Stockage inaccessible : " + e.message));
   }],
   onRuntimeInitialized: () => status(""),
-  setStatus: t => { if (t && !started) status("Chargement..."); }
+  setStatus: t => { if (t && !started && $("panel").style.display !== "block") status("Chargement..."); }
 };
 $("canvas").addEventListener("contextmenu", e => e.preventDefault());
 document.addEventListener("visibilitychange", () => { if (document.hidden && started) FS.syncfs(false, () => {}); });
