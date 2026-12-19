@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Heroes II iPad</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Heroes II">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="manifest" href="manifest.webmanifest">
+<style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none;background:#000;color:#fff;font-family:-apple-system,sans-serif;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+#canvas{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;touch-action:none}
+#panel{position:absolute;inset:0;z-index:5;display:none;overflow:auto;text-align:center;padding:24px;box-sizing:border-box;background:#000 url(fheroes2.jpeg) center/cover}
+#box{display:inline-block;background:rgba(0,0,0,.82);border-radius:14px;padding:20px 28px;max-width:640px}
+button{font-size:20px;margin:6px;padding:10px 18px}
+input[type=file]{display:none}
+#status{position:absolute;left:0;right:0;bottom:8%;z-index:6;text-align:center;font-size:20px;text-shadow:0 0 4px #000;pointer-events:none}
+#rotate{display:none;position:fixed;inset:0;z-index:10;background:#000;font:bold 20pt sans-serif;align-items:center;justify-content:center;text-align:center;padding:30px}
+@media (orientation:portrait){#rotate{display:flex}}
+small{opacity:.7}a{color:#9cf}
+</style>
+</head>
+<body>
+<canvas id="canvas" width="640" height="480"></canvas>
+<div id="panel"><div id="box">
+  <h1>Heroes II pour iPad</h1>
+  <div id="importBox">
+    <p>Importez le fichier <b>Heroes2-iPad.zip</b> ou le dossier du jeu. Vos fichiers restent sur l'iPad.</p>
+    <button id="pickZip">Importer le zip du jeu</button><button id="pickDir">Importer le dossier du jeu</button>
+  </div>
+  <div id="playBox">
+    <button id="play">Jouer</button><br>
+    <button id="export">Exporter les sauvegardes</button><button id="wipe">Supprimer tous les fichiers</button>
+  </div>
+  <div id="iconBox"><button id="pickIcon">Choisir mon icône</button><div id="iconNote"></div></div>
+  <p><small>fheroes2 (GPL-2.0) - <a href="https://github.com/ihhub/fheroes2">code source</a></small></p>
+</div></div>
+<div id="status">Chargement...</div>
+<div id="rotate">Tournez l'iPad à l'horizontale</div>
+<input type="file" id="loadzip" accept=".zip,application/zip">
+<input type="file" id="loaddir" webkitdirectory multiple>
+<input type="file" id="loadicon" accept="image/*">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js" crossorigin="anonymous"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const BASE = "/fheroes2", DATA = BASE + "/data", SAVES = BASE + "/.fheroes2/files/save", CFG = BASE + "/.fheroes2/fheroes2.cfg";
+const menu = location.search.includes("menu");
+let started = false;
+
+// iOS reports the screen in portrait and the engine sizes the canvas from it: give it the window instead.
+for (const [k, v] of [["width", () => innerWidth], ["height", () => innerHeight]]) Object.defineProperty(screen, k, { configurable: true, get: v });
+addEventListener("orientationchange", () => setTimeout(() => dispatchEvent(new Event("resize")), 300));
+
+const status = t => { $("status").textContent = t || ""; };
+const sync = populate => new Promise((ok, ko) => FS.syncfs(populate, e => e ? ko(e) : ok()));
+const mkdirs = p => FS.mkdirTree(p);
+const exists = p => { try { FS.stat(p); return true; } catch { return false; } };
+const installed = () => exists(DATA + "/data") && FS.readdir(DATA + "/data").some(n => n.toUpperCase() === "HEROES2.AGG");
+
+// Where a file from the zip or the folder goes; null to ignore it.
+function target(name) {
+  const parts = name.replace(/\\/g, "/").split("/").filter(Boolean);
+  const file = parts[parts.length - 1];
+  if (!file || file.startsWith(".")) return null;
+  const i = parts.findIndex(p => /^(data|maps|music|anim)$/i.test(p));
+  if (i >= 0 && i < parts.length - 1) return DATA + "/" + [parts[i].toLowerCase(), ...parts.slice(i + 1)].join("/");
+  if (/\.sav[c]?$|\.hgs$/i.test(file)) return SAVES + "/" + file;
+  if (file.toLowerCase() === "fheroes2.cfg") return CFG;
+  return null;
+}
+
+// Game resolution with the same shape as the screen, so nothing is stretched.
+function adapt(text) {
+  const long = Math.max(innerWidth, innerHeight), short = Math.min(innerWidth, innerHeight);
+  const h = 600, w = Math.round(h * long / short / 4) * 4;
+  const set = (key, value) => {
+    const re = new RegExp("^" + key + " *=.*$", "m");
+    text = re.test(text) ? text.replace(re, () => key + " = " + value) : text + "\n" + key + " = " + value + "\n";
+  };
+  set("videomode", w + "x" + h + ":" + w + "x" + h);
+  set("fullscreen", "on");
+  set("scroll speed", "0");
+  set("first time game run", "off");
+  return text;
+}
+
+async function write(path, bytes) {
+  if (path === CFG) bytes = new TextEncoder().encode(adapt(new TextDecoder().decode(bytes)));
+  mkdirs(path.slice(0, path.lastIndexOf("/")));
+  FS.writeFile(path, bytes);
+}
+
+async function importEntries(entries) {
+  const wanted = entries.map(e => ({ ...e, to: target(e.name) })).filter(e => e.to);
+  if (!wanted.some(e => e.to.toUpperCase().endsWith("/DATA/HEROES2.AGG"))) throw new Error("Ces fichiers ne contiennent pas Heroes II (data/HEROES2.AGG manque).");
+  let n = 0;
+  for (const e of wanted) {
+    await write(e.to, await e.read());
+    if (++n % 10 === 0 || n === wanted.length) status("Copie des fichiers... " + n + " / " + wanted.length);
+  }
+  if (!exists(CFG)) await write(CFG, new TextEncoder().encode("lang = fr\n"));
+  status("Enregistrement, patientez...");
+  await sync(false);
+  status("");
+}
+
+async function importWith(getEntries) {
+  $("importBox").style.display = "none";
+  try {
+    status("Ouverture...");
+    await importEntries(await getEntries());
+    refresh();
+  } catch (e) {
+    status("");
+    alert("Import impossible : " + e.message);
+    refresh();
+  }
+}
+
+function refresh() {
+  const ok = installed();
+  $("panel").style.display = "block";
+  $("importBox").style.display = ok ? "none" : "block";
+  $("playBox").style.display = ok ? "block" : "none";
+}
+
+function start() {
+  if (started) return;
+  started = true;
+  $("panel").style.display = "none";
+  status("Démarrage...");
+  setTimeout(() => status(""), 1500);
+  removeRunDependency("syncfs");
+}
+
+$("pickZip").onclick = () => $("loadzip").click();
+$("pickDir").onclick = () => $("loaddir").click();
+if (!("webkitdirectory" in $("loaddir"))) $("pickDir").style.display = "none";
+$("loadzip").onchange = e => {
+  const f = e.target.files[0];
+  if (f) importWith(async () => Object.values((await JSZip.loadAsync(f)).files).filter(z => !z.dir).map(z => ({ name: z.name, read: () => z.async("uint8array") })));
+};
+$("loaddir").onchange = e => {
+  const list = [...e.target.files];
+  if (list.length) importWith(async () => list.map(f => ({ name: f.webkitRelativePath || f.name, read: async () => new Uint8Array(await f.arrayBuffer()) })));
+};
+$("play").onclick = start;
+$("export").onclick = async () => {
+  if (!exists(SAVES)) return alert("Aucune sauvegarde.");
+  const zip = new JSZip();
+  for (const n of FS.readdir(SAVES)) if (n !== "." && n !== "..") zip.file("save/" + n, FS.readFile(SAVES + "/" + n));
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await zip.generateAsync({ type: "blob" }));
+  a.download = "Heroes2-sauvegardes.zip";
+  document.body.append(a); a.click(); a.remove();
+};
+$("wipe").onclick = () => {
+  if (!confirm("Supprimer tous les fichiers ? Toutes vos sauvegardes seront perdues.")) return;
+  const clear = dir => { for (const n of FS.readdir(dir)) { if (n === "." || n === "..") continue; const p = dir + "/" + n; if (FS.isDir(FS.stat(p).mode)) { clear(p); FS.rmdir(p); } else FS.unlink(p); } };
+  clear(BASE);
+  sync(false).then(() => location.reload());
+};
+
+// The engine reads these globals.
+window.Module = {
+  canvas: $("canvas"),
+  preRun: [() => {
+    Object.assign(ENV, { FHEROES2_DATA: DATA, HOME: BASE });
+    addRunDependency("syncfs");
+    FS.mkdir(BASE);
+    FS.mount(IDBFS, {}, BASE);
+    sync(true).then(() => {
+      status("");
+      if (installed() && !menu) start(); else refresh();
+    }, e => status("Stockage inaccessible : " + e.message));
+  }],
+  onRuntimeInitialized: () => status(""),
+  setStatus: t => { if (t && !started) status("Chargement..."); }
+};
+$("canvas").addEventListener("contextmenu", e => e.preventDefault());
+document.addEventListener("visibilitychange", () => { if (document.hidden && started) FS.syncfs(false, () => {}); });
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+const s = document.createElement("script");
+s.src = "fheroes2.js";
+document.head.append(s);
+
+// Home screen icon chosen by the user: kept in localStorage on the device, never uploaded.
+(function () {
+  const note = $("iconNote");
+  function apply(url) {
+    const l = document.createElement("link"); l.rel = "apple-touch-icon"; l.href = url;
+    document.querySelector("link[rel=apple-touch-icon]").replaceWith(l);
+    const m = document.querySelector("link[rel=manifest]"); if (m) m.remove();
+    const img = new Image(); img.src = url; img.width = img.height = 44; img.style.verticalAlign = "middle";
+    note.textContent = " Faites maintenant Partager puis « Sur l'écran d'accueil »"; note.prepend(img);
+  }
+  if (navigator.standalone) note.textContent = "Pour changer l'icône, ouvrez le lien dans Safari";
+  const saved = localStorage.getItem("heroes2-icon"); if (saved) apply(saved);
+  $("pickIcon").onclick = () => $("loadicon").click();
+  $("loadicon").onchange = e => {
+    const file = e.target.files[0]; if (!file) return;
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement("canvas"); c.width = c.height = 180;
+      const x = c.getContext("2d"), side = Math.min(img.width, img.height);
+      x.imageSmoothingEnabled = side >= 90;
+      x.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, 180, 180);
+      const url = c.toDataURL("image/png"); localStorage.setItem("heroes2-icon", url); apply(url); URL.revokeObjectURL(img.src);
+    };
+    img.onerror = () => { note.textContent = "Cette image ne peut pas être lue"; };
+    img.src = URL.createObjectURL(file);
+  };
+})();
+</script>
+</body>
+</html>
